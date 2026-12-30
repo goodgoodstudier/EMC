@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.log
+.idea/
+.vscode/
+cache/
+logs/
+datasets_coco_voc/
+OWOD_ImageSets/
+weights/
+segment-anything-2/
+checkpoints/*
+!checkpoints/thingness_prior_v4_dual_mlp.pt

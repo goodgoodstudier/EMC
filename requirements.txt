@@ -1,0 +1,12 @@
+torch
+torchvision
+numpy
+scikit-learn
+scipy
+opencv-python
+Pillow
+hydra-core
+iopath
+omegaconf
+antlr4-python3-runtime
+portalocker
