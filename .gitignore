@@ -3,7 +3,6 @@ __pycache__/
 *.log
 .idea/
 .vscode/
-cache/
 logs/
 datasets_coco_voc/
 OWOD_ImageSets/

@@ -168,7 +168,7 @@ def main():
         for idx, (images, targets, paths) in enumerate(loader):
             img_np = (images[0].clamp(0, 1) * 255).permute(1, 2, 0) \
                 .to(torch.uint8).cpu().numpy()
-            results = model.inference(np.ascontiguousarray(img_np), key=paths[0])
+            results = model.inference(np.ascontiguousarray(img_np))
             t_labels = targets[0] if (targets is not None and len(targets) > 0) else None
 
             n = len(results)

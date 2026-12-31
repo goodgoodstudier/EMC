@@ -528,13 +528,6 @@ def main():
         model = raw
 
     os.makedirs(args.save_dir, exist_ok=True)
-    if is_main:
-        raw.unknown_save_dir = args.save_dir
-        try:
-            if not str(getattr(config, 'UNKNOWN_DUMP_DIR', '') or ''):
-                config.UNKNOWN_DUMP_DIR = os.path.join(args.save_dir, 'sacd_dump')
-        except Exception:
-            pass
 
     total_steps = 0
     _done_stop = False
@@ -566,7 +559,7 @@ def main():
                 gt_boxes = [t[:, :4].to(device).float() for t in targets]
                 gt_labels = [t[:, 4].long().tolist() for t in targets]
                 loss_dict, stats = model(images, gt_boxes, gt_labels,
-                                         task_id=task_id, epoch=epoch, image_keys=paths)
+                                         task_id=task_id, epoch=epoch)
                 loss = loss_dict["total_loss"]
                 if not torch.isfinite(loss):
                     logger.warning(f"[Train] task={task_id} ep{epoch} step{step} "
@@ -655,9 +648,6 @@ def main():
             final = os.path.join(args.save_dir, f"task{task_id}_final.pth")
             raw.save_checkpoint(final, epochs - 1, task_id)
             logger.info(f"[Train] saved {final}")
-            if int(getattr(config, "UNKNOWN_SAVE_TASK", 2)) == task_id and \
-                    bool(getattr(config, "UNKNOWN_SAVE_ENABLE", True)):
-                raw.dump_unknown_cands(args.save_dir)
         if _done_stop:
             break
         if is_dist:

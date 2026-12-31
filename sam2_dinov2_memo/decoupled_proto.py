@@ -237,15 +237,6 @@ class GMMPrototypeLibrary:
         self.background_tentative: Dict[int, dict] = {}
         self._bg_tent_id = 0
         self._bg_flush_idx = 0
-        self.last_sacd_decisions: List[tuple] = []
-        self._last_far_feats = None
-        self._last_far_scores = None
-        self._last_near_count = 0
-        self._dump_idx = 0
-        self._last_raw_feats = None
-        self._last_raw_scores = None
-        self._last_sacd_cands = None
-        self._last_sacd_labels = None
 
     def e_step(self, x: torch.Tensor, library_type: str = 'known') -> torch.Tensor:
         """E-step：计算每个样本属于每个GMM组件的后验概率。
@@ -364,15 +355,6 @@ class GMMPrototypeLibrary:
         feats = features.detach().cpu()
         n_samples = feats.shape[0]
         self.last_sacd_k = 0
-        self._last_raw_feats = feats
-        if meta_scores is None:
-            self._last_raw_scores = None
-        else:
-            _ms = (meta_scores.detach().cpu().numpy()
-                   if torch.is_tensor(meta_scores) else np.asarray(meta_scores))
-            self._last_raw_scores = _ms if _ms.shape[0] == n_samples else None
-        self._last_sacd_cands = None
-        self._last_sacd_labels = None
 
         sacd_min = int(getattr(self.cfg, 'SACD_MIN_SAMPLES', 30))
         n_boot = int(getattr(self.cfg, 'SACD_N_BOOTSTRAP', 10))
@@ -391,14 +373,12 @@ class GMMPrototypeLibrary:
         if len(self.unknown_protos) == 0:
             if n_samples < max(3, min_cluster_size):
                 self.unknown_candidate_buffer.extend(feats.unbind(0))
-                self._maybe_dump_sacd_snapshot(n_samples, n_samples)
                 return
             self._rebuild_unknown_protos_by_sacd(
                 feats, max_unknown_protos=max_unknown_protos,
                 n_bootstrap=n_boot, n_runs=n_runs, min_gain=1,
                 min_cluster_size=min_cluster_size,
                 meta_scores=meta_scores, meta_conf=meta_conf)
-            self._maybe_dump_sacd_snapshot(n_samples, n_samples)
             return
 
         initialized_protos = [(lbl, p) for lbl, p in self.unknown_protos.items() if p.is_initialized()]
@@ -426,10 +406,6 @@ class GMMPrototypeLibrary:
                   if torch.is_tensor(meta_scores) else np.asarray(meta_scores))
             far_scores = (ms[new_proto_mask.cpu().numpy()]
                           if ms.shape[0] == n_samples else None)
-        self.last_sacd_decisions = []
-        self._last_far_feats = feats[new_proto_mask]
-        self._last_far_scores = far_scores
-        self._last_near_count = int(near_feats.size(0))
         if n_new_candidates > 0:
             self.unknown_candidate_buffer.extend(feats[new_proto_mask].unbind(0))
             if bool(getattr(self.cfg, 'UNKNOWN_RECURRENCE_ENABLE', False)):
@@ -482,66 +458,6 @@ class GMMPrototypeLibrary:
 
         self.dedup_unknown_vs_unknown(
             threshold=float(getattr(self.cfg, 'UNKNOWN_MERGE_SIM', 0.90)))
-
-        self._maybe_dump_sacd_snapshot(n_samples, n_new_candidates)
-
-    def _maybe_dump_sacd_snapshot(self, n_samples, n_far):
-        """每 flush 落一份 npz（SACD 聚类前原始特征 / 聚类输入+标签 / 决策 / 库）。
-
-        及时存：逐 flush 即写（非训练末），以便训练中断后几乎完全可复用。
-        仅在 cfg.UNKNOWN_DUMP_DIR 非空时生效。文件名用单调 self._dump_idx，
-        绝不可用 self._flush_idx（无新远点的 flush 不递增，会覆盖前文件）。
-        """
-        dump_dir = str(getattr(self.cfg, 'UNKNOWN_DUMP_DIR', '') or '')
-        if not dump_dir:
-            return
-        try:
-            import os
-            import time
-            os.makedirs(dump_dir, exist_ok=True)
-            self._dump_idx += 1
-
-            def _as2d(x):
-                if torch.is_tensor(x):
-                    x = x.detach().cpu().numpy()
-                return (np.asarray(x, dtype=np.float32)
-                        if x is not None else np.zeros((0, self.feature_dim), np.float32))
-
-            raw = _as2d(self._last_raw_feats)
-            rs = self._last_raw_scores
-            rs = (np.asarray(rs, dtype=np.float32) if rs is not None
-                  else np.zeros((0,), np.float32))
-            far = _as2d(self._last_far_feats)
-            fs = self._last_far_scores
-            fs = (np.asarray(fs, dtype=np.float32) if fs is not None
-                  else np.zeros((0,), np.float32))
-            cands = _as2d(self._last_sacd_cands)
-            lbl = self._last_sacd_labels
-            lbl = (np.asarray(lbl, dtype=np.int32) if lbl is not None
-                   else np.zeros((0,), np.int32))
-            means = ([p.mean.detach().cpu().numpy() for p in self.unknown_protos.values()
-                      if p.is_initialized()] or [np.zeros(self.feature_dim, np.float32)])
-            counts = ([int(p.count) for p in self.unknown_protos.values()
-                       if p.is_initialized()] or [0])
-            tent_counts = [int(t['count']) for t in self.unknown_tentative.values()] or [0]
-            dec = np.asarray([str(tuple(d)) for d in self.last_sacd_decisions], dtype=object)
-            np.savez_compressed(
-                os.path.join(dump_dir, f"flush_{self._dump_idx:06d}.npz"),
-                ts=np.array([time.time()]),
-                n_samples=np.array([int(n_samples)]),
-                n_far=np.array([int(n_far)]),
-                n_near=np.array([int(self._last_near_count)]),
-                sacd_k=np.array([int(self.last_sacd_k)]),
-                raw_feats=raw, raw_scores=rs,
-                far_feats=far, far_scores=fs,
-                sacd_cands=cands, sacd_labels=lbl,
-                decisions=dec,
-                proto_means=np.asarray(means, dtype=np.float32),
-                proto_counts=np.asarray(counts, dtype=np.int32),
-                tent_counts=np.asarray(tent_counts, dtype=np.int32),
-            )
-        except Exception as e:
-            print(f"[SACD-Dump-WARN] {e}", flush=True)
 
     def _max_sim_to_unknown(self, center: torch.Tensor) -> float:
         """新簇中心与既有未知原型的最大余弦相似度（用于合并检查）。"""
@@ -950,8 +866,6 @@ class GMMPrototypeLibrary:
             k_star = _force_k
             labels = force_kmeans_labels(feats_np, _force_k, norm=_norm)
         self.last_sacd_k = int(k_star)
-        self._last_sacd_cands = feats_np.astype(np.float32, copy=False)
-        self._last_sacd_labels = np.asarray(labels, dtype=np.int32)
         if k_star < 1:
             return False
         n_existing = len([p for p in self.unknown_protos.values() if p.is_initialized()])
@@ -1039,8 +953,6 @@ class GMMPrototypeLibrary:
             k_star = _force_k
             labels = force_kmeans_labels(feats_np, _force_k, norm=_norm)
         self.last_sacd_k = int(k_star)
-        self._last_sacd_cands = feats_np.astype(np.float32, copy=False)
-        self._last_sacd_labels = np.asarray(labels, dtype=np.int32)
         if k_star < 1:
             return 0
         nms_sim = float(getattr(self.cfg, 'UNKNOWN_CLUSTER_NMS_SIM', 0.90))
@@ -1083,7 +995,6 @@ class GMMPrototypeLibrary:
             self._unknown_counter += 1
             n_created += 1
             decisions.append((c, n_c, round(_c_sim, 3), round(compact, 3), 'new'))
-        self.last_sacd_decisions = list(decisions)
         if n_created > 0:
             for _rf in rejected_feats:
                 self._push_unknown_pending(torch.from_numpy(_rf), 1.0, 0.0)

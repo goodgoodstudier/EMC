@@ -526,150 +526,6 @@ class SAM2ISLModel(nn.Module):
             self._sam2_backend = _SAM2Backend.get(self.cfg)
         return self._sam2_backend
 
-    def _cache_path(self, key: str, with_gt: bool = False, auto_enable: bool = True) -> str:
-        cache_dir = getattr(self.cfg, 'SAM2_MASK_CACHE_DIR', None)
-        if not cache_dir:
-            return None
-        fp = (f'{getattr(self.cfg, "IMAGE_SIZE", 600)}'
-              f'|{getattr(self.cfg, "GT_IOU_MATCH_THRESH", 0.5)}'
-              f'|{getattr(self.cfg, "SAM2_MAX_MASKS", 60)}'
-              f'|{getattr(self.cfg, "SAM2_POINTS_PER_SIDE", 32)}'
-              f'|{getattr(self.cfg, "SAM2_CROP_N_LAYERS", 0)}'
-              f'|{getattr(self.cfg, "SAM2_MIN_MASK_AREA", 100)}'
-              f'|{getattr(self.cfg, "SAM2_PART_IN_GT_THRESH", 0.8)}'
-              f'|{getattr(self.cfg, "SAM2_ENABLE_MERGE", True)}'
-              f'|{getattr(self.cfg, "SAM2_MERGE_SMALL_AREA_RATIO", 0.05)}'
-              f'|{getattr(self.cfg, "SAM2_MERGE_CONTAINMENT_THRESH", 0.7)}'
-              f'|{getattr(self.cfg, "SAM2_MERGE_MASK_IOU_THRESH", 0.3)}'
-              f'|{getattr(self.cfg, "SAM2_MERGE_MAX_ITERATIONS", 3)}'
-              f'|{getattr(self.cfg, "SAM2_MERGE_MIN_AREA", 100)}'
-              f'|{getattr(self.cfg, "SAM2_MERGE_MAX_MASKS", 100)}'
-              f'|{getattr(self.cfg, "SAM2_BG_FILTER_AREA_THRESH", 0.3)}'
-              f'|{getattr(self.cfg, "SAM2_BG_FILTER_BOUNDARY_THRESH", 2)}'
-              f'|{getattr(self.cfg, "SAM2_USE_SS_PROMPTS", False)}'
-              f'|{getattr(self.cfg, "SAM2_SS_MAX_BOXES", 1200)}'
-              f'|{getattr(self.cfg, "SAM2_SS_SCORE_THRESH", 0.5)}'
-              f'|{getattr(self.cfg, "SAM2_SS_MIN_AREA", 100)}'
-              f'|{getattr(self.cfg, "SAM2_USE_DENSE_OBJ_PROMPTS", False)}'
-              f'|{getattr(self.cfg, "SAM2_DENSE_OBJ_CKPT", "")}'
-              f'|{getattr(self.cfg, "SAM2_DENSE_OBJ_SCORE", 0.1)}'
-              f'|{getattr(self.cfg, "SAM2_DENSE_OBJ_TOPK", 200)}')
-        mode = 'gt' if with_gt else 'auto'
-        digest = hashlib.md5(f'{key}|{mode}|{fp}'.encode('utf-8')).hexdigest()[:16]
-        return os.path.join(cache_dir, f'{digest}.npz')
-
-    def _load_mask_cache(self, key: str, with_gt: bool = False, auto_enable: bool = True):
-        path = self._cache_path(key, with_gt, auto_enable)
-        if path is None or not os.path.exists(path):
-            return None
-        try:
-            data = np.load(path)
-            if 'auto_bboxes' not in data:
-                return None
-            known_bboxes = [tuple(int(v) for v in b) for b in data['known_bboxes']]
-            known_scores = [float(s) for s in data['known_scores']]
-            auto_bboxes = [tuple(int(v) for v in b) for b in data['auto_bboxes']]
-            auto_scores = [float(s) for s in data['auto_scores']]
-            part_dropped = int(data['part_dropped'][0]) if 'part_dropped' in data.files else 0
-            known_segs = None
-            if 'known_rles' in data.files:
-                known_segs = [_rle_to_seg(r)
-                              for r in json.loads(data['known_rles'][0].decode('utf-8'))]
-            auto_segs = None
-            if 'auto_rles' in data.files:
-                auto_segs = [_rle_to_seg(r)
-                             for r in json.loads(data['auto_rles'][0].decode('utf-8'))]
-            return (known_bboxes, known_scores, auto_bboxes, auto_scores,
-                    part_dropped, known_segs, auto_segs)
-        except Exception as _e:
-            logger.warning(f"[SAM2] 缓存读取失败({_e})，重新生成")
-            return None
-
-    def _save_mask_cache(self, key: str, known_bboxes, known_scores,
-                         auto_bboxes, auto_scores, with_gt: bool = False,
-                         part_dropped: int = 0,
-                         known_segs=None, auto_segs=None,
-                         auto_enable: bool = True):
-        path = self._cache_path(key, with_gt, auto_enable)
-        if path is None:
-            return
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = f'{path}.tmp{os.getpid()}.npz'
-            save_kwargs = dict(
-                known_bboxes=np.asarray(known_bboxes, dtype=np.int32).reshape(-1, 4),
-                known_scores=np.asarray(known_scores, dtype=np.float32),
-                auto_bboxes=np.asarray(auto_bboxes, dtype=np.int32).reshape(-1, 4),
-                auto_scores=np.asarray(auto_scores, dtype=np.float32),
-                part_dropped=np.asarray([part_dropped], dtype=np.int32),
-            )
-            if known_segs is not None:
-                save_kwargs['known_rles'] = np.array(
-                    [json.dumps([_seg_to_rle(s) for s in known_segs]).encode('utf-8')])
-            if auto_segs is not None:
-                save_kwargs['auto_rles'] = np.array(
-                    [json.dumps([_seg_to_rle(s) for s in auto_segs]).encode('utf-8')])
-            np.savez(tmp, **save_kwargs)
-            os.replace(tmp, path)
-        except Exception as _e:
-            logger.warning(f"[SAM2] 缓存写入失败({_e})")
-
-    def _raw_amg_cache_path(self, key: str) -> str:
-        cache_dir = getattr(self.cfg, 'SAM2_MASK_CACHE_DIR', None)
-        if not cache_dir or not key:
-            return None
-        fp = (f'{getattr(self.cfg, "IMAGE_SIZE", 600)}'
-              f'|{getattr(self.cfg, "SAM2_MAX_MASKS", 60)}'
-              f'|{getattr(self.cfg, "SAM2_POINTS_PER_SIDE", 32)}'
-              f'|{getattr(self.cfg, "SAM2_CROP_N_LAYERS", 0)}'
-              f'|{getattr(self.cfg, "SAM2_MIN_MASK_AREA", 100)}')
-        digest = hashlib.md5(f'raw|{key}|{fp}'.encode('utf-8')).hexdigest()[:16]
-        return os.path.join(cache_dir, f'{digest}.npz')
-
-    def _load_raw_amg(self, key: str):
-        path = self._raw_amg_cache_path(key)
-        if path is None or not os.path.exists(path):
-            return None
-        try:
-            data = np.load(path)
-            if 'raw_rles' not in data or 'raw_bboxes' not in data:
-                return None
-            bboxes = np.asarray(data['raw_bboxes'], dtype=np.int32).reshape(-1, 4)
-            scores = np.asarray(data['raw_scores'], dtype=np.float32).reshape(-1)
-            stabs = np.asarray(data['raw_stabs'], dtype=np.float32).reshape(-1)
-            rle_list = json.loads(data['raw_rles'][0].decode('utf-8'))
-            out = []
-            for i, rle in enumerate(rle_list):
-                b = bboxes[i]
-                out.append({'segmentation': _rle_to_seg(rle),
-                            'bbox': [int(b[0]), int(b[1]), int(b[2]), int(b[3])],
-                            'predicted_iou': float(scores[i]),
-                            'stability_score': float(stabs[i])})
-            return out
-        except Exception as _e:
-            logger.warning(f"[SAM2] raw-AMG 缓存读取失败({_e})，重新生成")
-            return None
-
-    def _save_raw_amg(self, key: str, amasks) -> None:
-        path = self._raw_amg_cache_path(key)
-        if path is None or not amasks:
-            return
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = f'{path}.tmp{os.getpid()}.npz'
-            bboxes = np.asarray([m['bbox'] for m in amasks], dtype=np.int32).reshape(-1, 4)
-            scores = np.asarray([float(m.get('predicted_iou', 0.0)) for m in amasks],
-                                dtype=np.float32)
-            stabs = np.asarray([float(m.get('stability_score', 0.0)) for m in amasks],
-                               dtype=np.float32)
-            rle_list = [_seg_to_rle(np.asarray(m['segmentation'], dtype=bool))
-                        for m in amasks]
-            np.savez(tmp, raw_bboxes=bboxes, raw_scores=scores, raw_stabs=stabs,
-                     raw_rles=np.array([json.dumps(rle_list).encode('utf-8')]))
-            os.replace(tmp, path)
-        except Exception as _e:
-            logger.warning(f"[SAM2] raw-AMG 缓存写入失败({_e})")
-
     def _denorm_to_uint8(self, img_tensor):
         """img_tensor: [3,H,W] 0-1(ToTensor) -> np.uint8 HWC。"""
         img = (img_tensor.clamp(0, 1) * 255).permute(1, 2, 0).to(torch.uint8).cpu().numpy()
@@ -744,18 +600,11 @@ class SAM2ISLModel(nn.Module):
 
         amasks = []
         if auto_enable:
-            _raw_key = getattr(self, '_cur_key', None)
-            raw = self._load_raw_amg(_raw_key) if _raw_key else None
-            if raw is not None:
-                amasks = raw
-            else:
-                try:
-                    amasks = backend.mask_generator.generate(image_np)
-                except Exception as _e:
-                    logger.warning(f"[SAM2] 自动掩码生成失败({_e})，未知来源跳过")
-                    amasks = []
-                if _raw_key:
-                    self._save_raw_amg(_raw_key, amasks)
+            try:
+                amasks = backend.mask_generator.generate(image_np)
+            except Exception as _e:
+                logger.warning(f"[SAM2] 自动掩码生成失败({_e})，未知来源跳过")
+                amasks = []
             if bool(getattr(self.cfg, 'SAM2_USE_SS_PROMPTS', False)):
                 try:
                     amasks += self._ss_prompt_masks(backend, image_np, amasks)
@@ -767,29 +616,10 @@ class SAM2ISLModel(nn.Module):
                 except Exception as _e:
                     logger.warning(f"[SAM2] dense objectness 框提示生成失败({_e})，跳过")
         amasks.sort(key=lambda m: -float(m['predicted_iou']))
-        _pd = __import__('os').environ.get('DUMP_PROP_DIR', '')
-        _stage = {}
-        if _pd:
-            def _bx(ms):
-                _o = []
-                for _m in ms:
-                    _b = _m.get('bbox')
-                    if _b is None:
-                        continue
-                    _x, _y, _w, _h = [float(_v) for _v in _b]
-                    _cb = _m.get('crop_box', (0, 0, W, H))
-                    _o.append([_x, _y, _x + _w, _y + _h,
-                               float(_m.get('predicted_iou', 0.0)),
-                               float(_cb[0]), float(_cb[1]),
-                               float(_cb[2]), float(_cb[3])])
-                return _o
-            _stage['raw'] = _bx(amasks)
         
         if amasks:
             from sam2_dinov2_memo.proposal import smart_merge_masks
             _w = amasks
-            if _pd:
-                _stage['top'] = _bx(_w)
             _pre = len(_w)
             _mc = 0
             if bool(getattr(self.cfg, 'SAM2_ENABLE_MERGE', True)):
@@ -815,31 +645,6 @@ class SAM2ISLModel(nn.Module):
             for k, v in _old.items():
                 if v is not None:
                     setattr(self.cfg, k, v)
-        if _pd:
-            _stage['known'] = [[float(_v) for _v in _b] + [float(_s)]
-                               for _b, _s in zip(known_bboxes, known_scores)]
-
-            def _egrad(_seg):
-                try:
-                    _s = _seg.astype(np.uint8)
-                    _er = __import__('cv2').erode(_s, np.ones((3, 3), np.uint8), iterations=1)
-                    _bd = (_s - _er).astype(bool)
-                    if not _bd.any():
-                        return 0.0
-                    return float(grad_map[_bd].mean())
-                except Exception:
-                    return 0.0
-
-            _kd = []
-            for _it in kept:
-                _sg = np.asarray(_it['seg'], dtype=bool)
-                _os, _ib, _ic, _hi = mask_objectness(_sg, grad_map, gray_img, H, W, self.cfg)
-                _kd.append([float(_v) for _v in _it['box']] +
-                           [float(_it['score']), str(_it.get('tag', '?')),
-                            float(_egrad(_sg)), float(_os),
-                            float(_sg.sum()) / float(H * W),
-                            float(gray_img[_sg].std()), float(_hi)])
-            _stage['kept'] = _kd
         if bool(getattr(self.cfg, 'SAM2_ENABLE_SEMANTIC_HOLISTIC', False)):
             try:
                 _sitems, _hstats = self._semantic_proposal_pipeline(
@@ -864,15 +669,6 @@ class SAM2ISLModel(nn.Module):
             auto_bboxes.append((x, y, x2, y2))
             auto_scores.append(it['score'])
             auto_segs.append(it['seg'])
-        if _pd:
-            try:
-                __import__('os').makedirs(_pd, exist_ok=True)
-                _k = getattr(self, '_cur_key', None)
-                _fn = str(_k) if _k is not None else 'nokey'
-                with open(__import__('os').path.join(_pd, _fn + '.json'), 'w') as _f:
-                    __import__('json').dump(_stage, _f)
-            except Exception as _e:
-                logger.warning(f'[PROP-DUMP] {_e}')
         return (known_bboxes, known_scores, known_segs, known_labels,
                 auto_bboxes, auto_scores, auto_segs, n_part_dropped)
 
@@ -1067,8 +863,7 @@ class SAM2ISLModel(nn.Module):
         gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
         return np.sqrt(gx * gx + gy * gy), gray
 
-    def extract_instances(self, image_np, key=None, gt_boxes=None, gt_labels=None,
-                          force_regen: bool = False, relax_auto_filter: bool = False,
+    def extract_instances(self, image_np, gt_boxes=None, gt_labels=None,
                           auto_enable: bool = True):
         """双源实例提取 -> (instances, inst_known, inst_labels, n_part_dropped)。
 
@@ -1083,14 +878,6 @@ class SAM2ISLModel(nn.Module):
         gt_boxes(训练/有标注)提供时: GT 框做 SAM2 框提示出已知实例，自动掩码
         只保留与 GT 不重叠、且非已知物体部位的候选作未知来源(双源)。
         gt_boxes 为空时退化为纯自动掩码发现。
-
-        key: 图像标识（路径/哈希），提供时将 SAM2 结果缓存到磁盘并在后续复用。
-
-        force_regen: True 时忽略磁盘缓存，强制重新运行 SAM2 生成掩码
-            （用于阈值/参数变更后需重跑，或缓存被污染时）。
-        relax_auto_filter: True 时跳过 SAM2_UNKNOWN_* 面积/置信度质量门槛，
-            放行全部自动掩码候选（仅推理/可视化用）。宽松模式下不写入磁盘缓存，
-            避免污染训练用缓存。
         """
         use_gt = bool(getattr(self.cfg, 'SAM2_GT_PROMPT_ENABLE', True)) and gt_boxes is not None
         if use_gt and torch.is_tensor(gt_boxes):
@@ -1098,57 +885,26 @@ class SAM2ISLModel(nn.Module):
         elif use_gt:
             use_gt = bool(len(gt_boxes) > 0)
 
-        self._cur_key = key
         part_dropped = 0
-        cached = None
-        if key and not force_regen:
-            cached = self._load_mask_cache(key, with_gt=use_gt, auto_enable=auto_enable)
-        if cached is not None:
-            (known_bboxes, known_scores, auto_bboxes, auto_scores,
-             part_dropped, known_segs, auto_segs) = cached
-            known_labels = self._as_label_list(gt_labels)
-            H, W = image_np.shape[:2]
-            kept_idx = list(range(len(auto_bboxes)))
-            auto_bboxes = [auto_bboxes[i] for i in kept_idx]
-            auto_scores = [auto_scores[i] for i in kept_idx]
-            if auto_segs is not None:
-                auto_segs = [auto_segs[i] for i in kept_idx]
-            if bool(getattr(self.cfg, 'MASK_HIERARCHY_SUPPRESS', True)) and auto_segs:
-                bg_ratio = float(getattr(self.cfg, 'BG_SAMPLE_MIN_AREA_RATIO', 0.15))
-                h_idx = self._suppress_contained_masks(
-                    auto_bboxes, auto_scores, auto_segs,
-                    contain_thresh=float(getattr(self.cfg, 'MASK_CONTAIN_THRESH', 0.9)),
-                    area_ratio_thresh=float(getattr(self.cfg, 'MASK_AREA_RATIO_THRESH', 0.5)),
-                    max_suppressor_area=bg_ratio * H * W)
-                auto_bboxes = [auto_bboxes[i] for i in h_idx]
-                auto_scores = [auto_scores[i] for i in h_idx]
-                auto_segs = [auto_segs[i] for i in h_idx]
-        else:
-            gt_np = None
-            if use_gt:
-                gt_np = (gt_boxes.detach().cpu().numpy().astype(np.float32)
-                         if torch.is_tensor(gt_boxes) else np.asarray(gt_boxes, dtype=np.float32))
-            (known_bboxes, known_scores, known_segs, known_labels,
-             auto_bboxes, auto_scores, auto_segs, part_dropped) = self._sam2_dual_source(
-                image_np, gt_np, self._as_label_list(gt_labels), auto_enable=auto_enable)
+        gt_np = None
+        if use_gt:
+            gt_np = (gt_boxes.detach().cpu().numpy().astype(np.float32)
+                     if torch.is_tensor(gt_boxes) else np.asarray(gt_boxes, dtype=np.float32))
+        (known_bboxes, known_scores, known_segs, known_labels,
+         auto_bboxes, auto_scores, auto_segs, part_dropped) = self._sam2_dual_source(
+            image_np, gt_np, self._as_label_list(gt_labels), auto_enable=auto_enable)
 
-            H, W = image_np.shape[:2]
-            if bool(getattr(self.cfg, 'MASK_HIERARCHY_SUPPRESS', True)) and auto_segs:
-                bg_ratio = float(getattr(self.cfg, 'BG_SAMPLE_MIN_AREA_RATIO', 0.15))
-                h_idx = self._suppress_contained_masks(
-                    auto_bboxes, auto_scores, auto_segs,
-                    contain_thresh=float(getattr(self.cfg, 'MASK_CONTAIN_THRESH', 0.9)),
-                    area_ratio_thresh=float(getattr(self.cfg, 'MASK_AREA_RATIO_THRESH', 0.5)),
-                    max_suppressor_area=bg_ratio * H * W)
-                auto_bboxes = [auto_bboxes[i] for i in h_idx]
-                auto_scores = [auto_scores[i] for i in h_idx]
-                auto_segs = [auto_segs[i] for i in h_idx]
-            if key and not relax_auto_filter and (known_bboxes or auto_bboxes):
-                self._save_mask_cache(key, known_bboxes, known_scores,
-                                      auto_bboxes, auto_scores, with_gt=use_gt,
-                                      part_dropped=part_dropped,
-                                      known_segs=known_segs, auto_segs=auto_segs,
-                                      auto_enable=auto_enable)
+        H, W = image_np.shape[:2]
+        if bool(getattr(self.cfg, 'MASK_HIERARCHY_SUPPRESS', True)) and auto_segs:
+            bg_ratio = float(getattr(self.cfg, 'BG_SAMPLE_MIN_AREA_RATIO', 0.15))
+            h_idx = self._suppress_contained_masks(
+                auto_bboxes, auto_scores, auto_segs,
+                contain_thresh=float(getattr(self.cfg, 'MASK_CONTAIN_THRESH', 0.9)),
+                area_ratio_thresh=float(getattr(self.cfg, 'MASK_AREA_RATIO_THRESH', 0.5)),
+                max_suppressor_area=bg_ratio * H * W)
+            auto_bboxes = [auto_bboxes[i] for i in h_idx]
+            auto_scores = [auto_scores[i] for i in h_idx]
+            auto_segs = [auto_segs[i] for i in h_idx]
 
         if not auto_enable:
             auto_bboxes, auto_scores, auto_segs = [], [], []
@@ -1261,7 +1017,7 @@ class SAM2ISLModel(nn.Module):
                 kept.append(idx)
         return sorted(kept)
 
-    def get_overall_proposals(self, image_np, key=None, auto_enable=True):
+    def get_overall_proposals(self, image_np, auto_enable=True):
         """整体提议：全量 AMG 池去 重复/碎片/非物体 后的高质整体提议(filter_proposals 输出)。
 
         处理流程：
@@ -1273,20 +1029,13 @@ class SAM2ISLModel(nn.Module):
         因此整体提议 ≈ raw 池的规模和覆盖，但每个提议更整体、更干净。
         返回 (auto_bboxes, auto_scores, auto_segs)。
         """
-        if key:
-            self._cur_key = key
         backend = self._get_sam2()
-        _raw_key = getattr(self, '_cur_key', None)
-        raw = self._load_raw_amg(_raw_key) if _raw_key else None
-        if raw is None:
-            if bool(getattr(self.cfg, 'SAM2_AMG_BF16_GENERATE', False)):
-                import torch
-                with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
-                    raw = backend.mask_generator.generate(image_np)
-            else:
+        if bool(getattr(self.cfg, 'SAM2_AMG_BF16_GENERATE', False)):
+            import torch
+            with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
                 raw = backend.mask_generator.generate(image_np)
-            if _raw_key:
-                self._save_raw_amg(_raw_key, raw)
+        else:
+            raw = backend.mask_generator.generate(image_np)
         if not raw:
             return [], [], []
         H, W = image_np.shape[:2]
@@ -1759,16 +1508,12 @@ class SAM2ISLModel(nn.Module):
         return snap
 
     def _gather_lib_union(self, features, all_is_known, all_gt_labels, all_bg_flags,
-                          all_scores=None, all_gt_iou=None,
-                          all_bboxes=None, all_image_idx=None):
+                          all_scores=None, all_gt_iou=None):
         if all_scores is None:
             all_scores = [1.0] * len(all_is_known)
         if all_gt_iou is None:
             all_gt_iou = [0.0] * len(all_is_known)
         if self.ddp_world <= 1:
-            if all_bboxes is not None:
-                return (features, all_is_known, all_gt_labels, all_bg_flags, all_scores,
-                        all_gt_iou, all_bboxes, all_image_idx)
             return (features, all_is_known, all_gt_labels, all_bg_flags, all_scores,
                     all_gt_iou)
         import torch.distributed as dist
@@ -1804,17 +1549,6 @@ class SAM2ISLModel(nn.Module):
         u_sco = _gather_tensor(sco, fill=0.0)
         gio = torch.tensor(all_gt_iou, dtype=torch.float32, device=dev)
         u_gio = _gather_tensor(gio, fill=0.0)
-        if all_bboxes is not None:
-            bpad = torch.zeros((max_n, 4), dtype=torch.float32, device=dev)
-            bpad[: local_n] = torch.as_tensor(all_bboxes, dtype=torch.float32, device=dev)
-            bg = [torch.zeros((max_n, 4), dtype=torch.float32, device=dev)
-                  for _ in range(self.ddp_world)]
-            dist.all_gather(bg, bpad)
-            u_bbox = torch.cat([bg[r][: int(mm.item())] for r, mm in enumerate(sizes)], dim=0)
-            u_imgix = _gather_tensor(
-                torch.tensor(all_image_idx, dtype=torch.long, device=dev), fill=-1)
-            return (u_feats, u_isk.tolist(), u_gtl.tolist(), u_bgf.tolist(),
-                    u_sco.tolist(), u_gio.tolist(), u_bbox, u_imgix)
         return (u_feats, u_isk.tolist(), u_gtl.tolist(), u_bgf.tolist(),
                 u_sco.tolist(), u_gio.tolist())
 
@@ -1827,170 +1561,43 @@ class SAM2ISLModel(nn.Module):
         dist.all_reduce(t, op=dist.ReduceOp.MAX)
         return int(t.item())
 
-    def _img_key_id(self, key):
-        """把 image stem 映射为稳定整数(供跨卡保存溯源); 未注册则登记。"""
-        if key is None:
-            return -1
-        if not hasattr(self, '_img_key_map'):
-            self._img_key_map = {}
-            self._img_key_list = []
-        if key not in self._img_key_map:
-            self._img_key_map[key] = len(self._img_key_list)
-            self._img_key_list.append(key)
-        return self._img_key_map[key]
-
-    def _write_records_npz(self, recs, npz_path):
-        """把一批 fig4 候选记录(feat/bbox/image_key/...)写成 npz。共用：逐 flush
-        即时落盘(中断可复用)与任务末合并 dump。"""
-        keys = ['feat', 'bbox', 'image_key', 'gt_iou', 'score', 'conf',
-                'true_class', 'cluster', 'step']
-        out = {}
-        for k in keys:
-            try:
-                out[k] = np.stack([r[k] for r in recs])
-            except Exception:
-                out[k] = np.asarray([r[k] for r in recs])
-        out['image_key_tbl'] = np.asarray(getattr(self, '_img_key_list', []),
-                                          dtype=np.unicode_)
-        np.savez(npz_path, **out)
-        return len(recs)
-
-    def _encode_features(self, crop_batch, mask_weights, crop_keys, crop_bboxes=None):
-        """DINOv2 crop 编码 + 逐图 pooled 缓存(及时落盘 / 跨 epoch-重启复用)。
-
-        仅在池化无可训参数(mask_mean/mean/max)时启用: 此时 backbone 冻结 + 池化
-        确定性 => pooled 与 (图像, 提案)1:1 且跨 epoch不变; 投影仍每 step 重算(可训)。
-        任何缓存异常/签名不符一律回算(数值等价, 不改变结果)。
-        返回 (features[N,proj] L2归一, pooled_all[N,pool_dim], proj_out_all[N,proj]).
-        """
-        import hashlib
+    def _encode_features(self, crop_batch, mask_weights):
+        """DINOv2 crop 编码。返回 (features[N,proj] L2归一, pooled_all[N,pool_dim], proj_out_all[N,proj])."""
         ext = self.extractor
         N = crop_batch.size(0)
         dev = crop_batch.device
-        pooling = str(getattr(self.cfg, 'FEATURE_POOLING', 'mask_mean'))
-        cache_dir = str(getattr(self.cfg, 'DINO_FEAT_CACHE_DIR', '') or '')
-        cache_ok = bool(cache_dir) and pooling in ('mask_mean', 'mean', 'max')
-        fp = (f"{getattr(self.cfg, 'DINOV2_MODEL', '')}|{pooling}|"
-              f"{getattr(self.cfg, 'IMAGE_SIZE', 600)}|"
-              f"{bool(getattr(ext, 'dual_scale', False))}|"
-              f"{getattr(ext, 'pool_dim', '?')}")
-        for _k in ('GT_IOU_MATCH_THRESH', 'SAM2_MAX_MASKS', 'SAM2_MIN_MASK_AREA',
-                   'SAM2_PART_IN_GT_THRESH', 'SAM2_POINTS_PER_SIDE', 'SAM2_CROP_N_LAYERS',
-                   'SAM2_ENABLE_MERGE', 'SAM2_MERGE_SMALL_AREA_RATIO',
-                   'SAM2_MERGE_CONTAINMENT_THRESH', 'SAM2_MERGE_MASK_IOU_THRESH',
-                   'SAM2_MERGE_MAX_ITERATIONS', 'SAM2_MERGE_MIN_AREA', 'SAM2_MERGE_MAX_MASKS',
-                   'SAM2_BG_FILTER_AREA_THRESH', 'SAM2_BG_FILTER_BOUNDARY_THRESH'):
-            fp += f"|{getattr(self.cfg, _k, '')}"
-
         pooled_rows = [None] * N
-        groups = {}
-        if cache_ok:
-            for i, k in enumerate(crop_keys or []):
-                if k is None:
-                    continue
-                groups.setdefault(str(k), []).append(i)
-
-        def _sig(idxs):
-            h = hashlib.md5(); h.update(fp.encode('utf-8'))
-            if crop_bboxes is not None:
-                for i in idxs:
-                    h.update(np.asarray(crop_bboxes[i], dtype=np.float64).round().tobytes())
-            else:
-                for i in idxs:
-                    h.update(crop_batch[i].detach().cpu().numpy().tobytes())
-            return h.hexdigest()[:16]
-
-        dirty_keys = set()
-        if cache_ok:
-            for k, idxs in groups.items():
-                hit = False
-                try:
-                    sig = _sig(idxs)
-                    p = os.path.join(cache_dir,
-                                     f"{hashlib.md5((k + '|' + sig).encode()).hexdigest()[:16]}.npz")
-                    if os.path.exists(p):
-                        arr = np.load(p)['pooled']
-                        if arr.shape[0] == len(idxs):
-                            for row, i in zip(arr, idxs):
-                                pooled_rows[i] = torch.from_numpy(row.astype(np.float32)).to(dev)
-                            hit = True
-                except Exception:
-                    hit = False
-                if not hit:
-                    dirty_keys.add(k)
-
-        todo = [i for i in range(N) if pooled_rows[i] is None]
-        if todo:
-            _ck = max(1, int(getattr(self.cfg, 'FEAT_CHUNK', 64)))
-            for _i in range(0, len(todo), _ck):
-                _idx = todo[_i:_i + _ck]
-                _sel = torch.as_tensor(_idx, device=dev)
-                _cb = crop_batch[_sel]
-                _mw = mask_weights[_sel] if mask_weights is not None else None
-                ext(_cb, mask_weights=_mw)
-                _lp = getattr(ext, '_last_pooled', None)
-                if _lp is None:
-                    continue
-                for row, i in zip(_lp, _idx):
-                    pooled_rows[i] = row
-
+        _ck = max(1, int(getattr(self.cfg, 'FEAT_CHUNK', 64)))
+        for _i in range(0, N, _ck):
+            _idx = list(range(_i, min(_i + _ck, N)))
+            _sel = torch.as_tensor(_idx, device=dev)
+            _cb = crop_batch[_sel]
+            _mw = mask_weights[_sel] if mask_weights is not None else None
+            ext(_cb, mask_weights=_mw)
+            _lp = getattr(ext, '_last_pooled', None)
+            if _lp is None:
+                continue
+            for row, i in zip(_lp, _idx):
+                pooled_rows[i] = row
         _ref = next((pooled_rows[i] for i in range(N)
                      if pooled_rows[i] is not None and pooled_rows[i].dtype != torch.float32),
                     None)
         _dt = _ref.dtype if _ref is not None else torch.float32
         pooled_all = torch.stack([pooled_rows[i].to(_dt) for i in range(N)], 0)
-
-        if cache_ok:
-            for k in dirty_keys:
-                idxs = groups.get(k, [])
-                if not idxs:
-                    continue
-                try:
-                    os.makedirs(cache_dir, exist_ok=True)
-                    sig = _sig(idxs)
-                    arr = torch.stack([pooled_rows[i] for i in idxs], 0).detach().cpu().numpy()
-                    p = os.path.join(cache_dir,
-                                     f"{hashlib.md5((k + '|' + sig).encode()).hexdigest()[:16]}.npz")
-                    np.savez_compressed(p, pooled=arr.astype(np.float32))
-                except Exception as _e:
-                    print(f"[DINO-Cache-WARN] {_e}", flush=True)
-
         proj_out = (ext.projector(pooled_all)
                     if getattr(ext, 'projector', None) is not None else pooled_all)
         features = F.normalize(proj_out, p=2, dim=1)
         return features, pooled_all, proj_out
 
-    def dump_unknown_cands(self, dirpath):
-
-        recs = getattr(self, '_save_unknown_records', [])
-        if not recs:
-            return False
-        os.makedirs(dirpath, exist_ok=True)
-        npz_path = os.path.join(dirpath, 'unknown_cands.npz')
-        n = self._write_records_npz(recs, npz_path)
-        self._save_unknown_records = []
-        print(f"[UNKNOWN-SAVE] dumped {n} cands -> {npz_path}", flush=True)
-        return True
-
-    def forward(self, images, gt_boxes=None, gt_labels=None, task_id=1, epoch=0,
-                image_keys=None):
-        """images: [B,3,H,W] 0-1; gt_boxes/gt_labels: list[B] (可含空)。
-
-        image_keys: list[B] 图像标识，提供时 SAM2 掩码走磁盘缓存（跨 epoch/重启复用）。
-        """
+    def forward(self, images, gt_boxes=None, gt_labels=None, task_id=1, epoch=0):
+        """images: [B,3,H,W] 0-1; gt_boxes/gt_labels: list[B] (可含空)。"""
         self.global_step += 1
         images = images.to(self.device)
         B = images.size(0)
-        self._save_unk = bool(getattr(self.cfg, 'UNKNOWN_SAVE_ENABLE', True)) and (
-            task_id == int(getattr(self.cfg, 'UNKNOWN_SAVE_TASK', 2)))
-        if self._save_unk and not hasattr(self, '_save_unknown_records'):
-            self._save_unknown_records = []
         stats = {'n_instances': 0, 'n_known_gt': 0, 'n_unknown_inst': 0, 'n_part_dropped': 0,
                  'n_known_src': 0, 'n_auto_src': 0, 'n_bg_src': 0, 'n_unknown_src': 0,
                  'dedup': 0}
         all_crops, all_bboxes, all_is_known, all_gt_labels, all_bg_flags = [], [], [], [], []
-        all_crop_keys = []
-        all_image_key_idx = [] if self._save_unk else None
         all_gt_iou = []
         all_instances_seg, all_scores = [], []
         all_obj_labels = []
@@ -2009,14 +1616,13 @@ class SAM2ISLModel(nn.Module):
 
         for b in range(B):
             img_np = self._denorm_to_uint8(images[b])
-            key = image_keys[b] if image_keys is not None else None
             t_gt = gt_boxes[b] if (gt_boxes and b < len(gt_boxes)) else None
             t_gt = t_gt.to(self.device) if t_gt is not None and t_gt.numel() else None
             t_lbl = gt_labels[b] if (gt_labels and b < len(gt_labels)) else None
             if t_lbl is not None:
                 t_lbl = torch.as_tensor(t_lbl, dtype=torch.long, device=self.device)
             instances, inst_known, inst_labels, n_part_dropped = self.extract_instances(
-                img_np, key=key, gt_boxes=t_gt, gt_labels=t_lbl, auto_enable=auto_enable)
+                img_np, gt_boxes=t_gt, gt_labels=t_lbl, auto_enable=auto_enable)
             n_auto_start = int(sum(inst_known))
             n_auto_end = len(instances)
             stats['n_part_dropped'] += int(n_part_dropped)
@@ -2038,13 +1644,10 @@ class SAM2ISLModel(nn.Module):
             matched = [lbl if lbl is not None else -1 for lbl in inst_labels]
             all_crops.extend(crops)
             all_bboxes.extend(bboxes)
-            all_crop_keys.extend([key] * len(instances))
             all_instances_seg.extend(segs)
             all_scores.extend(scores)
             all_is_known.extend(is_known)
             all_gt_labels.extend(matched)
-            if self._save_unk:
-                all_image_key_idx.extend([self._img_key_id(key)] * len(instances))
             if gt_np is not None and len(gt_np):
                 _iou_list = []
                 for _j in range(len(instances)):
@@ -2099,7 +1702,7 @@ class SAM2ISLModel(nn.Module):
                 mask_weights = self._compute_patch_mask_weights(
                     all_instances_seg, all_bboxes, self.extractor.backbone.patch_size)
             features, pooled_all, proj_out_all = self._encode_features(
-                crop_batch, mask_weights, all_crop_keys, all_bboxes)
+                crop_batch, mask_weights)
             self.extractor._last_pooled = pooled_all
             self.extractor._last_proj_out = proj_out_all
             stats['N'] = crop_batch.size(0)
@@ -2182,37 +1785,13 @@ class SAM2ISLModel(nn.Module):
 
         sync_every = int(getattr(self.cfg, 'SYNC_EVERY_N_STEPS', 0))
         if sync_every > 0 and gstep % sync_every != 0:
-            if self._save_unk:
-                u_feats, u_isk, u_gtl, u_bgf, u_scores, u_gt_iou, u_bbox, u_imgix = (
-                    features.detach(), all_is_known, all_gt_labels, all_bg_flags,
-                    all_scores, all_gt_iou, all_bboxes, all_image_key_idx)
-            else:
-                u_feats, u_isk, u_gtl, u_bgf, u_scores, u_gt_iou = (
-                    features.detach(), all_is_known, all_gt_labels, all_bg_flags,
-                    all_scores, all_gt_iou)
+            u_feats, u_isk, u_gtl, u_bgf, u_scores, u_gt_iou = (
+                features.detach(), all_is_known, all_gt_labels, all_bg_flags,
+                all_scores, all_gt_iou)
         else:
-            if self._save_unk:
-                u_feats, u_isk, u_gtl, u_bgf, u_scores, u_gt_iou, u_bbox, u_imgix = (
-                    self._gather_lib_union(
-                        features.detach(), all_is_known, all_gt_labels, all_bg_flags,
-                        all_scores, all_gt_iou, all_bboxes, all_image_key_idx))
-            else:
-                u_feats, u_isk, u_gtl, u_bgf, u_scores, u_gt_iou = self._gather_lib_union(
-                    features.detach(), all_is_known, all_gt_labels, all_bg_flags,
-                    all_scores, all_gt_iou)
-        _dd = str(getattr(self.cfg, 'DUMP_FEATS_DIR', ''))
-        if _dd:
-            try:
-                import os as _dos
-                import numpy as _dnp
-                _dos.makedirs(_dd, exist_ok=True)
-                _tag = str(getattr(self.cfg, 'DUMP_FEATS_TAG', 'x'))
-                _dnp.savez(_dos.path.join(_dd, f'{_tag}_{int(gstep):06d}.npz'),
-                           f=u_feats.detach().float().cpu().numpy(),
-                           y=_dnp.asarray(u_gtl, dtype=_dnp.int64),
-                           k=_dnp.asarray(u_isk, dtype=_dnp.int64))
-            except Exception as _e:
-                print('[DUMP] fail', _e, flush=True)
+            u_feats, u_isk, u_gtl, u_bgf, u_scores, u_gt_iou = self._gather_lib_union(
+                features.detach(), all_is_known, all_gt_labels, all_bg_flags,
+                all_scores, all_gt_iou)
 
         u_known_idx, u_unknown_idx, u_bg_idx = self._route_channels(
             u_feats, u_isk, u_gtl, u_bgf)
@@ -2240,15 +1819,6 @@ class SAM2ISLModel(nn.Module):
                 pl.unknown_score_buffer = []
             if not hasattr(pl, 'unknown_conf_buffer'):
                 pl.unknown_conf_buffer = []
-            if self._save_unk:
-                if not hasattr(pl, 'unknown_bbox_buffer'):
-                    pl.unknown_bbox_buffer = []
-                if not hasattr(pl, 'unknown_img_buffer'):
-                    pl.unknown_img_buffer = []
-                if not hasattr(pl, 'unknown_giou_buffer'):
-                    pl.unknown_giou_buffer = []
-                if not hasattr(pl, 'unknown_gtl_buffer'):
-                    pl.unknown_gtl_buffer = []
             if hasattr(self.extractor, 'aux_classifier'):
                 with torch.no_grad():
                     _conf_all = self.extractor.aux_classifier(
@@ -2293,23 +1863,10 @@ class SAM2ISLModel(nn.Module):
                 pl.unknown_buffer.append(f)
                 pl.unknown_score_buffer.append(float(u_scores[i]))
                 pl.unknown_conf_buffer.append(float(_conf_all[i]))
-                if self._save_unk:
-                    pl.unknown_bbox_buffer.append(
-                        np.asarray(u_bbox[i], dtype=np.float32).reshape(4))
-                    pl.unknown_img_buffer.append(int(u_imgix[i]))
-                    pl.unknown_giou_buffer.append(
-                        float(u_gt_iou[i]) if i < len(u_gt_iou) else 0.0)
-                    pl.unknown_gtl_buffer.append(
-                        int(u_gtl[i]) if i < len(u_gtl) else -1)
                 if len(pl.unknown_buffer) > _max_buf:
                     del pl.unknown_buffer[0]
                     del pl.unknown_score_buffer[0]
                     del pl.unknown_conf_buffer[0]
-                    if self._save_unk:
-                        del pl.unknown_bbox_buffer[0]
-                        del pl.unknown_img_buffer[0]
-                        del pl.unknown_giou_buffer[0]
-                        del pl.unknown_gtl_buffer[0]
             stats['u_owner_gt'] = stats.get('u_owner_gt', 0) + _n_owner_gt
             stats['u_owner_bg'] = stats.get('u_owner_bg', 0) + _n_owner_bg
         if bool(getattr(self.cfg, 'BG_PROTO_ENABLE', True)) and u_bg_idx:
@@ -2620,20 +2177,9 @@ class SAM2ISLModel(nn.Module):
                     feats_t = feats_t[_keep]
                     _scores_kept = _scores_all[_keep].tolist()
                     _conf_kept = _conf_all[_keep].tolist()
-                    if self._save_unk:
-                        _keep_list = _keep.cpu().tolist()
-                        _bbox_kept = [b for b, k in zip(pl.unknown_bbox_buffer, _keep_list) if k]
-                        _img_kept = [v for v, k in zip(pl.unknown_img_buffer, _keep_list) if k]
-                        _giou_kept = [g for g, k in zip(pl.unknown_giou_buffer, _keep_list) if k]
-                        _gtl_kept = [g for g, k in zip(pl.unknown_gtl_buffer, _keep_list) if k]
                 else:
                     _scores_kept = _scores_all.tolist()
                     _conf_kept = _conf_all.tolist()
-                    if self._save_unk:
-                        _bbox_kept = list(pl.unknown_bbox_buffer)
-                        _img_kept = list(pl.unknown_img_buffer)
-                        _giou_kept = list(pl.unknown_giou_buffer)
-                        _gtl_kept = list(pl.unknown_gtl_buffer)
                     stats['u_pre_n'] = int(feats_t.size(0))
                     stats['u_pre_keep'] = int(feats_t.size(0))
                     stats['u_pre_k'] = 0.0
@@ -2647,50 +2193,9 @@ class SAM2ISLModel(nn.Module):
                         max_unknown_protos=int(getattr(self.cfg, 'UNKNOWN_K_MAX', 20)),
                         new_proto_threshold=float(getattr(self.cfg, 'UNKNOWN_NEW_PROTO_THRESHOLD', 0.6)),
                         meta_scores=_scores_kept, meta_conf=_conf_kept)
-                    if self._save_unk and len(feats_t) > 0:
-                        _proto_ids = [l for l, _p in pl.unknown_protos.items() if _p.is_initialized()]
-                        if _proto_ids:
-                            _centers = F.normalize(torch.stack(
-                                [pl.unknown_protos[l].mean for l in _proto_ids]), p=2, dim=1).to(dev)
-                            _fn = F.normalize(feats_t, p=2, dim=1)
-                            _sim = _fn @ _centers.T
-                            _best, _bidx = _sim.max(dim=1)
-                            _labels = [_proto_ids[j] for j in _bidx.tolist()]
-                        else:
-                            _labels = [-1] * feats_t.size(0)
-                            _best = torch.zeros(feats_t.size(0), device=dev)
-                        _recs_start = len(self._save_unknown_records)
-                        for j in range(feats_t.size(0)):
-                            self._save_unknown_records.append(dict(
-                                step=int(gstep),
-                                feat=feats_t[j].detach().cpu().numpy().astype(np.float32),
-                                bbox=_bbox_kept[j],
-                                image_key=_img_kept[j],
-                                gt_iou=_giou_kept[j],
-                                score=_scores_kept[j],
-                                conf=_conf_kept[j],
-                                true_class=_gtl_kept[j],
-                                cluster=_labels[j],
-                            ))
-                        _save_dir = getattr(self, 'unknown_save_dir', '')
-                        if _save_dir:
-                            _new = self._save_unknown_records[_recs_start:]
-                            if _new:
-                                _fd = os.path.join(_save_dir, 'unknown_cands_flush')
-                                try:
-                                    os.makedirs(_fd, exist_ok=True)
-                                    self._write_records_npz(
-                                        _new, os.path.join(_fd, f"flush_{int(gstep):09d}.npz"))
-                                except Exception as _e:
-                                    print(f"[UNKNOWN-SAVE-WARN] flush dump {_e}", flush=True)
                     pl.unknown_buffer.clear()
                     pl.unknown_score_buffer.clear()
                     pl.unknown_conf_buffer.clear()
-                    if self._save_unk:
-                        pl.unknown_bbox_buffer = []
-                        pl.unknown_img_buffer = []
-                        pl.unknown_giou_buffer = []
-                        pl.unknown_gtl_buffer = []
                 else:
                     stats['u_retain_low'] = stats.get('u_retain_low', 0) + 1
 
@@ -2788,8 +2293,7 @@ class SAM2ISLModel(nn.Module):
             if not t.numel():
                 continue
             instances, inst_known, inst_labels, _ = self.extract_instances(
-                np.ascontiguousarray(img), key=_paths[0],
-                gt_boxes=t[:, :4], gt_labels=t[:, 4])
+                np.ascontiguousarray(img), gt_boxes=t[:, :4], gt_labels=t[:, 4])
             crops = [i[0] for i in instances]
             if not crops:
                 continue
@@ -2874,8 +2378,7 @@ class SAM2ISLModel(nn.Module):
             if not t.numel():
                 continue
             instances, inst_known, inst_labels, _ = self.extract_instances(
-                np.ascontiguousarray(img), key=_paths[0],
-                gt_boxes=t[:, :4], gt_labels=t[:, 4])
+                np.ascontiguousarray(img), gt_boxes=t[:, :4], gt_labels=t[:, 4])
             crops = [i[0] for i in instances]
             if not crops:
                 continue
@@ -3026,7 +2529,7 @@ class SAM2ISLModel(nn.Module):
         return _head
 
     @torch.no_grad()
-    def inference(self, image_np, key=None, gt_boxes=None, gt_labels=None,
+    def inference(self, image_np, gt_boxes=None, gt_labels=None,
                   auto_enable=True, return_cands=False, return_bg=False):
         """返回 list[{'bbox','seg','label','score','kind'}]。
 
@@ -3047,7 +2550,7 @@ class SAM2ISLModel(nn.Module):
         但未做三库 known/unknown/background 路由），用于诊断"候选覆盖"。
         """
         instances, _, _, _ = self.extract_instances(
-            image_np, key=key, gt_boxes=gt_boxes, gt_labels=gt_labels,
+            image_np, gt_boxes=gt_boxes, gt_labels=gt_labels,
             auto_enable=auto_enable)
         results = []
         cand_boxes = [list(x[1]) for x in instances] if return_cands else None
